@@ -2872,42 +2872,216 @@ functions:
                 return tables
 
 
-            def fts_tables(db):
-                return [
-                    row[0]
-                    for row in db.execute(
+            def locate_option(sql, option):
+                """Find an fts5 option.
+
+                Returns (comma index, value start, value end, raw value). The value span
+                includes its quotes. ``content`` must not match ``content_rowid``.
+                """
+                lower = sql.lower()
+                token = option.lower()
+                i = 0
+                while True:
+                    j = lower.find(token, i)
+                    if j < 0:
+                        return None
+                    end = j + len(token)
+                    if end < len(sql) and (sql[end].isalnum() or sql[end] == "_"):
+                        i = j + 1
+                        continue
+                    comma = j - 1
+                    while comma >= 0 and sql[comma].isspace():
+                        comma -= 1
+                    if comma < 0 or sql[comma] != ",":
+                        i = j + 1
+                        continue
+                    p = end
+                    while p < len(sql) and sql[p].isspace():
+                        p += 1
+                    if p >= len(sql) or sql[p] != "=":
+                        i = j + 1
+                        continue
+                    p += 1
+                    while p < len(sql) and sql[p].isspace():
+                        p += 1
+                    if p >= len(sql):
+                        return None
+                    if sql[p] in "'\"":
+                        quote = sql[p]
+                        start = p
+                        p += 1
+                        raw_start = p
+                        while p < len(sql) and sql[p] != quote:
+                            p += 1
+                        raw = sql[raw_start:p]
+                        value_end = p + 1 if p < len(sql) else p
+                        return comma, start, value_end, raw
+                    start = p
+                    while p < len(sql) and sql[p] not in ",)":
+                        p += 1
+                    return comma, start, p, sql[start:p].strip()
+
+
+            def option_value(sql, option):
+                found = locate_option(sql, option)
+                if found is None:
+                    return None
+                return found[3]
+
+
+            def strip_option(sql, option):
+                found = locate_option(sql, option)
+                if found is None:
+                    return sql
+                comma, _start, value_end, _raw = found
+                return sql[:comma] + sql[value_end:]
+
+
+            def template_sql(sql):
+                """A copy of an fts5 statement that stock SQLite can create.
+
+                Apple's ``unicode61wrapper`` tokenizer is not in the system library. The
+                empty index records do not depend on it. Dropping the content table from
+                the copy avoids needing that table in the temporary database.
+                """
+                found = locate_option(sql, "tokenize")
+                if found is None:
+                    raise GraphError("Could not clear a search index that uses a private tokenizer.")
+                _comma, start, value_end, _raw = found
+                sql = sql[:start] + "'unicode61'" + sql[value_end:]
+                return strip_option(strip_option(sql, "content_rowid"), "content")
+
+
+            def empty_index_blobs(create_sql):
+                mem = sqlite3.connect(":memory:")
+                try:
+                    mem.execute(template_sql(create_sql))
+                    name = mem.execute(
                         "SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'"
+                    ).fetchone()[0]
+                    mem.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(name), q(name)))
+                    rows = dict(
+                        mem.execute("SELECT id, block FROM %s WHERE id IN (1, 10)" % q(name + "_data"))
                     )
-                ]
+                except sqlite3.DatabaseError as error:
+                    raise GraphError("Could not clear a search index that uses a private tokenizer: %s" % error)
+                if 1 not in rows or 10 not in rows:
+                    raise GraphError("Could not clear a search index that uses a private tokenizer.")
+                return rows[1], rows[10]
 
 
-            def trigger_names(db, like):
+            def leaves_public_index(sql):
+                content = option_value(sql, "content")
+                return bool(content) and (content in PUBLIC_TABLES or content in BOOKKEEPING)
+
+
+            def sync_triggers(rows, index):
+                quoted = '"' + index.replace('"', '""') + '"'
+                prefix = "__" + index + "_"
                 return [
-                    row[0]
-                    for row in db.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
-                        (like,),
-                    )
+                    (name, sql)
+                    for name, sql in rows
+                    if sql and (name.startswith(prefix) or quoted in sql)
                 ]
+
+
+            def shadow_exists(db, name):
+                return db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name,)).fetchone() is not None
+
+
+            def allow_shadow_writes(db):
+                """Let this connection write fts5 shadow tables.
+
+                SQLite 3.54 rejects those writes until SQLITE_DBCONFIG_WRITABLE_SCHEMA is on.
+                The PRAGMA for it is ignored on the system Python, so set it through the C API.
+                Python 3.12 and later expose setconfig. The system Python is 3.9, whose
+                connection object stores the sqlite3 pointer just after the object header.
+                """
+                if hasattr(db, "setconfig"):
+                    db.setconfig(1010, False)
+                    db.setconfig(1011, True)
+                    return
+                import ctypes
+                import ctypes.util
+
+                library = ctypes.util.find_library("sqlite3") or "libsqlite3.dylib"
+                lib = ctypes.CDLL(library)
+                config = ctypes.CFUNCTYPE(
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int),
+                )(("sqlite3_db_config", lib))
+                # CPython 3.9 stores the sqlite3 pointer immediately after the object header.
+                handle = ctypes.c_void_p.from_address(id(db) + 16).value
+                current = ctypes.c_int()
+                config(handle, 1010, 0, ctypes.byref(current))
+                config(handle, 1011, 1, ctypes.byref(current))
+
+
+            def clear_index_without_tokenizer(db, index, create_sql):
+                allow_shadow_writes(db)
+                averages, structure = empty_index_blobs(create_sql)
+                for suffix in ("_data", "_idx", "_docsize", "_content"):
+                    shadow = index + suffix
+                    if not shadow_exists(db, shadow):
+                        continue
+                    db.execute("DELETE FROM %s" % q(shadow))
+                    if suffix == "_data":
+                        db.execute("INSERT INTO %s(id, block) VALUES (1, ?)" % q(shadow), (sqlite3.Binary(averages),))
+                        db.execute(
+                            "INSERT INTO %s(id, block) VALUES (10, ?)" % q(shadow),
+                            (sqlite3.Binary(structure),),
+                        )
+
+
+            def missing_tokenizer(error):
+                return "no such tokenizer" in str(error).lower()
 
 
             def empty_tables(db):
+                """Delete personal rows and empty every search index.
+
+                A missing tokenizer used to abort the delete: the index triggers insert
+                into the virtual table, and system SQLite cannot open it. For those
+                indexes, drop the triggers, delete the rows, write the empty index
+                records, and put the triggers back so the daemon can index later.
+                """
                 tables = data_tables(db)
-                indexes = fts_tables(db)
-
-                def rebuild():
-                    for index in indexes:
-                        db.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(index), q(index)))
-
-                try:
-                    rebuild()
-                except sqlite3.DatabaseError:
-                    # An index can already be out of step with its table. Deleting still works.
-                    pass
+                indexes = db.execute(
+                    "SELECT name, ifnull(sql, '') FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'"
+                ).fetchall()
+                triggers = db.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL"
+                ).fetchall()
+                blind = []
+                plain = []
+                for name, sql in indexes:
+                    if leaves_public_index(sql):
+                        continue
+                    try:
+                        db.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(name), q(name)))
+                        plain.append(name)
+                    except sqlite3.DatabaseError as error:
+                        if missing_tokenizer(error):
+                            blind.append((name, sql))
+                        else:
+                            plain.append(name)
+                saved = []
+                for name, _sql in blind:
+                    for trigger_name, trigger_sql in sync_triggers(triggers, name):
+                        db.execute("DROP TRIGGER IF EXISTS %s" % q(trigger_name))
+                        saved.append(trigger_sql)
                 for table in tables:
                     db.execute("DELETE FROM %s" % q(table))
+                for name, sql in blind:
+                    clear_index_without_tokenizer(db, name, sql)
+                for trigger_sql in saved:
+                    db.execute(trigger_sql)
                 try:
-                    rebuild()
+                    for name in plain:
+                        db.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(name), q(name)))
                 except sqlite3.DatabaseError as error:
                     raise GraphError("Could not refresh a search index: %s" % error)
 
@@ -3336,42 +3510,216 @@ functions:
                 return tables
 
 
-            def fts_tables(db):
-                return [
-                    row[0]
-                    for row in db.execute(
+            def locate_option(sql, option):
+                """Find an fts5 option.
+
+                Returns (comma index, value start, value end, raw value). The value span
+                includes its quotes. ``content`` must not match ``content_rowid``.
+                """
+                lower = sql.lower()
+                token = option.lower()
+                i = 0
+                while True:
+                    j = lower.find(token, i)
+                    if j < 0:
+                        return None
+                    end = j + len(token)
+                    if end < len(sql) and (sql[end].isalnum() or sql[end] == "_"):
+                        i = j + 1
+                        continue
+                    comma = j - 1
+                    while comma >= 0 and sql[comma].isspace():
+                        comma -= 1
+                    if comma < 0 or sql[comma] != ",":
+                        i = j + 1
+                        continue
+                    p = end
+                    while p < len(sql) and sql[p].isspace():
+                        p += 1
+                    if p >= len(sql) or sql[p] != "=":
+                        i = j + 1
+                        continue
+                    p += 1
+                    while p < len(sql) and sql[p].isspace():
+                        p += 1
+                    if p >= len(sql):
+                        return None
+                    if sql[p] in "'\"":
+                        quote = sql[p]
+                        start = p
+                        p += 1
+                        raw_start = p
+                        while p < len(sql) and sql[p] != quote:
+                            p += 1
+                        raw = sql[raw_start:p]
+                        value_end = p + 1 if p < len(sql) else p
+                        return comma, start, value_end, raw
+                    start = p
+                    while p < len(sql) and sql[p] not in ",)":
+                        p += 1
+                    return comma, start, p, sql[start:p].strip()
+
+
+            def option_value(sql, option):
+                found = locate_option(sql, option)
+                if found is None:
+                    return None
+                return found[3]
+
+
+            def strip_option(sql, option):
+                found = locate_option(sql, option)
+                if found is None:
+                    return sql
+                comma, _start, value_end, _raw = found
+                return sql[:comma] + sql[value_end:]
+
+
+            def template_sql(sql):
+                """A copy of an fts5 statement that stock SQLite can create.
+
+                Apple's ``unicode61wrapper`` tokenizer is not in the system library. The
+                empty index records do not depend on it. Dropping the content table from
+                the copy avoids needing that table in the temporary database.
+                """
+                found = locate_option(sql, "tokenize")
+                if found is None:
+                    raise GraphError("Could not clear a search index that uses a private tokenizer.")
+                _comma, start, value_end, _raw = found
+                sql = sql[:start] + "'unicode61'" + sql[value_end:]
+                return strip_option(strip_option(sql, "content_rowid"), "content")
+
+
+            def empty_index_blobs(create_sql):
+                mem = sqlite3.connect(":memory:")
+                try:
+                    mem.execute(template_sql(create_sql))
+                    name = mem.execute(
                         "SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'"
+                    ).fetchone()[0]
+                    mem.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(name), q(name)))
+                    rows = dict(
+                        mem.execute("SELECT id, block FROM %s WHERE id IN (1, 10)" % q(name + "_data"))
                     )
-                ]
+                except sqlite3.DatabaseError as error:
+                    raise GraphError("Could not clear a search index that uses a private tokenizer: %s" % error)
+                if 1 not in rows or 10 not in rows:
+                    raise GraphError("Could not clear a search index that uses a private tokenizer.")
+                return rows[1], rows[10]
 
 
-            def trigger_names(db, like):
+            def leaves_public_index(sql):
+                content = option_value(sql, "content")
+                return bool(content) and (content in PUBLIC_TABLES or content in BOOKKEEPING)
+
+
+            def sync_triggers(rows, index):
+                quoted = '"' + index.replace('"', '""') + '"'
+                prefix = "__" + index + "_"
                 return [
-                    row[0]
-                    for row in db.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?",
-                        (like,),
-                    )
+                    (name, sql)
+                    for name, sql in rows
+                    if sql and (name.startswith(prefix) or quoted in sql)
                 ]
+
+
+            def shadow_exists(db, name):
+                return db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name,)).fetchone() is not None
+
+
+            def allow_shadow_writes(db):
+                """Let this connection write fts5 shadow tables.
+
+                SQLite 3.54 rejects those writes until SQLITE_DBCONFIG_WRITABLE_SCHEMA is on.
+                The PRAGMA for it is ignored on the system Python, so set it through the C API.
+                Python 3.12 and later expose setconfig. The system Python is 3.9, whose
+                connection object stores the sqlite3 pointer just after the object header.
+                """
+                if hasattr(db, "setconfig"):
+                    db.setconfig(1010, False)
+                    db.setconfig(1011, True)
+                    return
+                import ctypes
+                import ctypes.util
+
+                library = ctypes.util.find_library("sqlite3") or "libsqlite3.dylib"
+                lib = ctypes.CDLL(library)
+                config = ctypes.CFUNCTYPE(
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int),
+                )(("sqlite3_db_config", lib))
+                # CPython 3.9 stores the sqlite3 pointer immediately after the object header.
+                handle = ctypes.c_void_p.from_address(id(db) + 16).value
+                current = ctypes.c_int()
+                config(handle, 1010, 0, ctypes.byref(current))
+                config(handle, 1011, 1, ctypes.byref(current))
+
+
+            def clear_index_without_tokenizer(db, index, create_sql):
+                allow_shadow_writes(db)
+                averages, structure = empty_index_blobs(create_sql)
+                for suffix in ("_data", "_idx", "_docsize", "_content"):
+                    shadow = index + suffix
+                    if not shadow_exists(db, shadow):
+                        continue
+                    db.execute("DELETE FROM %s" % q(shadow))
+                    if suffix == "_data":
+                        db.execute("INSERT INTO %s(id, block) VALUES (1, ?)" % q(shadow), (sqlite3.Binary(averages),))
+                        db.execute(
+                            "INSERT INTO %s(id, block) VALUES (10, ?)" % q(shadow),
+                            (sqlite3.Binary(structure),),
+                        )
+
+
+            def missing_tokenizer(error):
+                return "no such tokenizer" in str(error).lower()
 
 
             def empty_tables(db):
+                """Delete personal rows and empty every search index.
+
+                A missing tokenizer used to abort the delete: the index triggers insert
+                into the virtual table, and system SQLite cannot open it. For those
+                indexes, drop the triggers, delete the rows, write the empty index
+                records, and put the triggers back so the daemon can index later.
+                """
                 tables = data_tables(db)
-                indexes = fts_tables(db)
-
-                def rebuild():
-                    for index in indexes:
-                        db.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(index), q(index)))
-
-                try:
-                    rebuild()
-                except sqlite3.DatabaseError:
-                    # An index can already be out of step with its table. Deleting still works.
-                    pass
+                indexes = db.execute(
+                    "SELECT name, ifnull(sql, '') FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE%fts5%'"
+                ).fetchall()
+                triggers = db.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql IS NOT NULL"
+                ).fetchall()
+                blind = []
+                plain = []
+                for name, sql in indexes:
+                    if leaves_public_index(sql):
+                        continue
+                    try:
+                        db.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(name), q(name)))
+                        plain.append(name)
+                    except sqlite3.DatabaseError as error:
+                        if missing_tokenizer(error):
+                            blind.append((name, sql))
+                        else:
+                            plain.append(name)
+                saved = []
+                for name, _sql in blind:
+                    for trigger_name, trigger_sql in sync_triggers(triggers, name):
+                        db.execute("DROP TRIGGER IF EXISTS %s" % q(trigger_name))
+                        saved.append(trigger_sql)
                 for table in tables:
                     db.execute("DELETE FROM %s" % q(table))
+                for name, sql in blind:
+                    clear_index_without_tokenizer(db, name, sql)
+                for trigger_sql in saved:
+                    db.execute(trigger_sql)
                 try:
-                    rebuild()
+                    for name in plain:
+                        db.execute("INSERT INTO %s(%s) VALUES ('rebuild')" % (q(name), q(name)))
                 except sqlite3.DatabaseError as error:
                     raise GraphError("Could not refresh a search index: %s" % error)
 
